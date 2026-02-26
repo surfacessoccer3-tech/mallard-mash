@@ -1,0 +1,464 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Mallard Mash</title>
+  <style>
+    html, body { margin: 0; padding: 0; background:#0b1020; color:#eaf0ff; font-family: system-ui, -apple-system, Segoe UI, Roboto, Arial, sans-serif; }
+    .wrap { display:flex; flex-direction:column; align-items:center; gap:10px; padding:16px; }
+    canvas { background: linear-gradient(#081028, #0a1b33 35%, #0b2a3a 60%, #073019);
+             border: 2px solid rgba(255,255,255,0.15); border-radius: 12px; }
+    .hud { width:min(900px, 95vw); display:flex; flex-wrap:wrap; gap:10px; align-items:center; justify-content:space-between; }
+    .pill { background: rgba(255,255,255,0.08); border: 1px solid rgba(255,255,255,0.12);
+            padding:8px 10px; border-radius: 999px; font-size: 14px; }
+    .tips { width:min(900px, 95vw); font-size: 14px; line-height: 1.35; opacity: 0.95; }
+    kbd { background: rgba(255,255,255,0.12); border:1px solid rgba(255,255,255,0.18); padding:2px 6px; border-radius: 6px; }
+    .muted { opacity: 0.85; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="hud">
+      <div class="pill"><b>Mallard Mash</b> — shoot drakes, avoid hens</div>
+      <div class="pill">Score: <span id="score">0</span></div>
+      <div class="pill">Combo: <span id="combo">x1</span></div>
+      <div class="pill">Ethics Meter: <span id="ethics">3</span> (hens left)</div>
+      <div class="pill">High Score: <span id="high">0</span></div>
+    </div>
+
+    <canvas id="game" width="900" height="540" aria-label="Mallard Mash canvas"></canvas>
+
+    <div class="tips">
+      <div><b>How to play</b></div>
+      <div class="muted">
+        Pivot: <kbd>←</kbd>/<kbd>→</kbd> or <kbd>A</kbd>/<kbd>D</kbd> • Shoot: <kbd>Space</kbd> • Pause: <kbd>P</kbd> • Restart: <kbd>R</kbd><br>
+        <b>Drake</b> (green/white) = +points • <b>Hen</b> (brown) = -points and Ethics Meter -1 • Ethics Meter at 0 = game over.
+      </div>
+    </div>
+  </div>
+
+<script>
+(() => {
+  const canvas = document.getElementById("game");
+  const ctx = canvas.getContext("2d");
+
+  const scoreEl = document.getElementById("score");
+  const comboEl = document.getElementById("combo");
+  const ethicsEl = document.getElementById("ethics");
+  const highEl = document.getElementById("high");
+
+  const W = canvas.width, H = canvas.height;
+
+  // ---------- Game State ----------
+  let keys = new Set();
+  let paused = false;
+  let gameOver = false;
+
+  let score = 0;
+  let combo = 1; // consecutive drake hits increase this (up to cap)
+  let ethics = 3; // unique feature: "hens allowed"
+  let highScore = Number(localStorage.getItem("mallardMashHigh") || 0);
+  highEl.textContent = highScore;
+
+  // Player (stationary hunter in a blind, pivots left/right)
+  const player = {
+    x: W / 2,
+    y: H - 60,
+    cooldown: 0,
+    angle: 0,       // radians, 0 = straight up
+    turnSpeed: 2.6, // radians per second
+    minAngle: -1.1, // about -63°
+    maxAngle:  1.1  // about +63°
+  };
+
+  // Bullets
+  const bullets = []; // {x,y,vx,vy,r}
+  const BULLET_SPEED = 760;
+
+  // Ducks
+  const ducks = []; // {x,y,vx,type,w,h,bob,phase}
+  const DUCK_ROWS_Y = [90, 140, 190, 240];
+  let spawnTimer = 0;
+
+  // Difficulty ramps
+  let timeAlive = 0;
+
+  // ---------- Helpers ----------
+  function clamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
+  function rand(lo, hi) { return lo + Math.random() * (hi - lo); }
+  function pick(arr) { return arr[(Math.random() * arr.length) | 0]; }
+
+  function updateHUD() {
+    scoreEl.textContent = score;
+    comboEl.textContent = "x" + combo;
+    ethicsEl.textContent = ethics;
+    highEl.textContent = highScore;
+  }
+
+  function endGame() {
+    gameOver = true;
+    if (score > highScore) {
+      highScore = score;
+      localStorage.setItem("mallardMashHigh", String(highScore));
+    }
+    updateHUD();
+  }
+
+  function reset() {
+    paused = false;
+    gameOver = false;
+    score = 0;
+    combo = 1;
+    ethics = 3;
+    timeAlive = 0;
+
+    bullets.length = 0;
+    ducks.length = 0;
+
+    player.x = W / 2;
+    player.cooldown = 0;
+    player.angle = 0;
+
+    spawnTimer = 0;
+    updateHUD();
+  }
+
+  // ---------- Drawing ----------
+  function drawBackground() {
+    // subtle stars
+    ctx.save();
+    ctx.globalAlpha = 0.25;
+    for (let i = 0; i < 70; i++) {
+      const x = (i * 97) % W;
+      const y = (i * 53) % (H * 0.55);
+      ctx.fillStyle = "white";
+      ctx.fillRect(x, y, 2, 2);
+    }
+    ctx.restore();
+
+    // horizon / marsh line
+    ctx.save();
+    ctx.globalAlpha = 0.25;
+    ctx.fillStyle = "black";
+    ctx.fillRect(0, H * 0.62, W, 2);
+    ctx.restore();
+  }
+
+  function drawPlayer() {
+    // Shotgun (rotated) + blind base (not rotated)
+    ctx.save();
+    ctx.translate(player.x, player.y);
+    ctx.rotate(player.angle);
+
+    const metal = "rgba(185,200,220,0.95)";
+    const darkMetal = "rgba(120,140,165,0.95)";
+    const wood = "rgba(145,95,55,0.95)";
+    const woodDark = "rgba(105,70,40,0.95)";
+
+    // Barrel
+    ctx.fillStyle = metal;
+    ctx.fillRect(-4, -70, 8, 62);
+
+    // Tip
+    ctx.fillStyle = darkMetal;
+    ctx.fillRect(-5, -74, 10, 6);
+
+    // Sight
+    ctx.globalAlpha = 0.9;
+    ctx.fillStyle = "rgba(255,255,255,0.7)";
+    ctx.fillRect(-1, -74, 2, 10);
+    ctx.globalAlpha = 1;
+
+    // Receiver
+    ctx.fillStyle = darkMetal;
+    ctx.fillRect(-10, -18, 20, 18);
+
+    // Trigger guard
+    ctx.strokeStyle = "rgba(220,220,220,0.8)";
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.ellipse(0, -6, 8, 6, 0, 0, Math.PI * 2);
+    ctx.stroke();
+
+    // Fore-end
+    ctx.fillStyle = wood;
+    ctx.fillRect(-9, -45, 18, 16);
+    ctx.fillStyle = woodDark;
+    ctx.fillRect(-9, -45, 18, 4);
+
+    // Stock
+    ctx.fillStyle = wood;
+    ctx.beginPath();
+    ctx.moveTo(-10, -6);
+    ctx.lineTo(-28, 6);
+    ctx.lineTo(-22, 26);
+    ctx.lineTo(8, 18);
+    ctx.lineTo(10, -6);
+    ctx.closePath();
+    ctx.fill();
+
+    // Butt pad
+    ctx.fillStyle = "rgba(40,40,40,0.9)";
+    ctx.fillRect(-28, 5, 7, 22);
+
+    ctx.restore();
+
+    // Blind base (stationary platform)
+    ctx.save();
+    ctx.translate(player.x, player.y);
+    ctx.globalAlpha = 0.9;
+    ctx.fillStyle = "rgba(70,110,70,0.9)";
+    ctx.fillRect(-90, 18, 180, 16);
+    ctx.globalAlpha = 1;
+    ctx.restore();
+  }
+
+  function drawBullet(b) {
+    ctx.save();
+    ctx.fillStyle = "rgba(255,240,200,0.95)";
+    ctx.beginPath();
+    ctx.arc(b.x, b.y, b.r, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  function drawDuck(d) {
+    const isDrake = d.type === "drake";
+    const dir = Math.sign(d.vx) || 1;
+
+    ctx.save();
+    ctx.translate(d.x, d.y);
+    ctx.scale(dir, 1);
+    ctx.translate(0, Math.sin(d.phase) * d.bob);
+
+    // wings
+    ctx.globalAlpha = 0.95;
+    ctx.fillStyle = isDrake ? "rgba(180,190,200,0.95)" : "rgba(145,110,70,0.95)";
+    ctx.beginPath();
+    ctx.ellipse(-8, 0, 18, 10, 0.25, 0, Math.PI * 2);
+    ctx.ellipse(10, -2, 16, 9, -0.35, 0, Math.PI * 2);
+    ctx.fill();
+
+    // body
+    ctx.fillStyle = isDrake ? "rgba(230,235,240,0.95)" : "rgba(165,120,80,0.95)";
+    ctx.beginPath();
+    ctx.ellipse(0, 4, 22, 12, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // head
+    ctx.fillStyle = isDrake ? "rgba(40,170,90,0.95)" : "rgba(120,85,55,0.95)";
+    ctx.beginPath();
+    ctx.ellipse(22, -4, 10, 8, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // beak
+    ctx.fillStyle = "rgba(245,175,60,0.95)";
+    ctx.beginPath();
+    ctx.moveTo(30, -4);
+    ctx.lineTo(40, -2);
+    ctx.lineTo(30, 0);
+    ctx.closePath();
+    ctx.fill();
+
+    ctx.restore();
+  }
+
+  function drawOverlayText() {
+    ctx.save();
+    ctx.textAlign = "center";
+    ctx.fillStyle = "rgba(255,255,255,0.95)";
+
+    if (paused && !gameOver) {
+      ctx.font = "700 40px system-ui";
+      ctx.fillText("PAUSED", W/2, H/2 - 20);
+      ctx.font = "16px system-ui";
+      ctx.fillText("Press P to resume", W/2, H/2 + 16);
+    }
+
+    if (gameOver) {
+      ctx.font = "800 46px system-ui";
+      ctx.fillText("GAME OVER", W/2, H/2 - 30);
+      ctx.font = "18px system-ui";
+      ctx.fillText("Press R to restart", W/2, H/2 + 10);
+      ctx.font = "16px system-ui";
+      ctx.fillText("Tip: build combos by hitting drakes in a row", W/2, H/2 + 40);
+    }
+    ctx.restore();
+  }
+
+  // ---------- Spawning ----------
+  function spawnDuck() {
+    const type = Math.random() < 0.72 ? "drake" : "hen";
+    const y = pick(DUCK_ROWS_Y) + rand(-10, 10);
+
+    const fromLeft = Math.random() < 0.5;
+    const x = fromLeft ? -40 : W + 40;
+
+    const base = 120 + timeAlive * 6;
+    const vx = (fromLeft ? 1 : -1) * rand(base, base + 120);
+
+    ducks.push({
+      x, y, vx, type,
+      w: 52, h: 26,
+      bob: rand(1.5, 4),
+      phase: rand(0, Math.PI * 2)
+    });
+  }
+
+  // ---------- Collisions ----------
+  function hitTestCircleRect(cx, cy, r, rx, ry, rw, rh) {
+    const closestX = clamp(cx, rx, rx + rw);
+    const closestY = clamp(cy, ry, ry + rh);
+    const dx = cx - closestX;
+    const dy = cy - closestY;
+    return (dx*dx + dy*dy) <= r*r;
+  }
+
+  // ---------- Update Loop ----------
+  let last = performance.now();
+
+  function loop(now) {
+    const dt = Math.min(0.033, (now - last) / 1000);
+    last = now;
+
+    ctx.clearRect(0, 0, W, H);
+    drawBackground();
+
+    if (!paused && !gameOver) {
+      timeAlive += dt;
+
+      // Pivot
+      const left = keys.has("ArrowLeft") || keys.has("a") || keys.has("A");
+      const right = keys.has("ArrowRight") || keys.has("d") || keys.has("D");
+      let turn = 0;
+      if (left) turn -= 1;
+      if (right) turn += 1;
+
+      player.angle += turn * player.turnSpeed * dt;
+      player.angle = clamp(player.angle, player.minAngle, player.maxAngle);
+
+      // Shooting
+      player.cooldown = Math.max(0, player.cooldown - dt);
+      const shoot = keys.has(" ");
+      if (shoot && player.cooldown === 0) {
+        const vx = Math.sin(player.angle) * BULLET_SPEED;
+        const vy = -Math.cos(player.angle) * BULLET_SPEED;
+
+        // Spawn bullet at barrel tip
+        const tipX = player.x + Math.sin(player.angle) * 70;
+        const tipY = player.y - Math.cos(player.angle) * 70;
+
+        bullets.push({ x: tipX, y: tipY, vx, vy, r: 5 });
+        player.cooldown = 0.18;
+      }
+
+      // Spawn ducks (ramps over time)
+      const spawnEvery = clamp(0.95 - timeAlive * 0.01, 0.35, 0.95);
+      spawnTimer += dt;
+      if (spawnTimer >= spawnEvery) {
+        spawnTimer = 0;
+        spawnDuck();
+        if (timeAlive > 20 && Math.random() < 0.25) spawnDuck();
+      }
+
+      // Update bullets
+      for (let i = bullets.length - 1; i >= 0; i--) {
+        const b = bullets[i];
+        b.x += b.vx * dt;
+        b.y += b.vy * dt;
+
+        if (b.y < -30 || b.y > H + 30 || b.x < -30 || b.x > W + 30) {
+          bullets.splice(i, 1);
+          if (combo > 1) combo = Math.max(1, combo - 1);
+          score = Math.max(0, score - 5);
+        }
+      }
+
+      // Update ducks
+      for (let i = ducks.length - 1; i >= 0; i--) {
+        const d = ducks[i];
+        d.x += d.vx * dt;
+        d.phase += dt * 6;
+
+        if (d.x < -80 || d.x > W + 80) {
+          ducks.splice(i, 1);
+        }
+      }
+
+      // Bullet vs Duck collisions
+      for (let bi = bullets.length - 1; bi >= 0; bi--) {
+        const b = bullets[bi];
+        let consumed = false;
+
+        for (let di = ducks.length - 1; di >= 0; di--) {
+          const d = ducks[di];
+          const rx = d.x - d.w/2;
+          const ry = d.y - d.h/2;
+
+          if (hitTestCircleRect(b.x, b.y, b.r, rx, ry, d.w, d.h)) {
+            bullets.splice(bi, 1);
+            ducks.splice(di, 1);
+            consumed = true;
+
+            if (d.type === "drake") {
+              score += Math.round(100 * combo);
+              combo = clamp(combo + 1, 1, 6);
+            } else {
+              score = Math.max(0, score - 150);
+              combo = 1;
+              ethics -= 1;
+              if (ethics <= 0) {
+                ethics = 0;
+                endGame();
+              }
+            }
+            break;
+          }
+        }
+
+        if (consumed) break;
+      }
+
+      updateHUD();
+    }
+
+    // Draw
+    for (const d of ducks) drawDuck(d);
+    for (const b of bullets) drawBullet(b);
+    drawPlayer();
+
+    // Aim line (matches angle)
+    ctx.save();
+    ctx.globalAlpha = 0.15;
+    ctx.strokeStyle = "white";
+    ctx.beginPath();
+    ctx.moveTo(player.x, player.y);
+    ctx.lineTo(
+      player.x + Math.sin(player.angle) * 900,
+      player.y - Math.cos(player.angle) * 900
+    );
+    ctx.stroke();
+    ctx.restore();
+
+    drawOverlayText();
+    requestAnimationFrame(loop);
+  }
+
+  // ---------- Input ----------
+  window.addEventListener("keydown", (e) => {
+    if (e.key === "p" || e.key === "P") { paused = !paused; return; }
+    if (e.key === "r" || e.key === "R") { reset(); return; }
+    keys.add(e.key);
+    if (["ArrowLeft","ArrowRight"," "].includes(e.key)) e.preventDefault();
+  });
+
+  window.addEventListener("keyup", (e) => { keys.delete(e.key); });
+
+  // Start
+  reset();
+  requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>
